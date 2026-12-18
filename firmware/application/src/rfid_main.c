@@ -6,7 +6,7 @@
 device_mode_t rfid_state = DEVICE_MODE_NONE;
 
 // External declaration for field state
-extern bool m_is_field_on;
+extern volatile bool m_is_field_on;
 
 /**
  * @brief Function for enter tag reader mode
@@ -37,8 +37,14 @@ void reader_mode_enter(void) {
 /**
  * @brief Function for enter tag emulation mode
  */
-void tag_mode_enter(void) {
+static void enter_tag_mode(bool field_wake) {
     if (rfid_state != DEVICE_MODE_TAG) {
+#if defined(PROJECT_CHAMELEON_ULTRA)
+        // system_off_enter() held both reader outputs low for 50 ms before
+        // entering System OFF or resetting on a persistent LF field.
+        bool settled = field_wake && rfid_state == DEVICE_MODE_NONE && !m_is_field_on &&
+                       !nrf_gpio_pin_out_read(READER_POWER) && !nrf_gpio_pin_out_read(LF_ANT_DRIVER);
+#endif
         rfid_state = DEVICE_MODE_TAG;
 
 #if defined(PROJECT_CHAMELEON_ULTRA)
@@ -64,12 +70,22 @@ void tag_mode_enter(void) {
         nrf_gpio_pin_set(HF_ANT_SEL);       // hf ant switch to emulation mode
         // give time for fields to shutdown, else we get spurious LF detection triggered in LF emul
         // need at least about 30ms on dev kit
-        bsp_delay_ms(60);
+        if (!settled) {
+            bsp_delay_ms(60);
+        }
 #endif
 
         // to run tag emulation
         tag_emulation_sense_run();
     }
+}
+
+void tag_mode_enter(void) {
+    enter_tag_mode(false);
+}
+
+void tag_mode_enter_on_field_wake(void) {
+    enter_tag_mode(true);
 }
 
 /**

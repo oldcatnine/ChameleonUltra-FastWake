@@ -9,6 +9,9 @@
 
 APP_TIMER_DEF(m_app_sleep_timer);       //The timer for equipment sleep
 static volatile bool m_system_off_enter = false;
+// Keep cancellation separate from the queued timeout. An IRQ may queue a new
+// timeout even while the main loop is returning from a cancelled shutdown.
+static volatile bool m_sleep_cancelled = false;
 
 extern bool g_is_ble_connected; //Link to log in BLE
 extern bool g_is_tag_emulating; //The status of the logo emulation card
@@ -21,6 +24,7 @@ extern volatile bool m_is_field_on; //NFC field generator state from app_main.c
  */
 static void timer_sleep_event_handle(void *arg) {
     // The sleep conditions are achieved, set the logo bit, so that the processing in the main
+    m_sleep_cancelled = false;
     m_system_off_enter = true;
 }
 
@@ -37,6 +41,7 @@ void sleep_timer_init(void) {
 /**@brief Sleeping soft timer stop
  */
 void sleep_timer_stop() {
+    m_sleep_cancelled = true;
     m_system_off_enter = false;
     ret_code_t err_code = app_timer_stop(m_app_sleep_timer);
     APP_ERROR_CHECK(err_code);
@@ -56,6 +61,11 @@ void sleep_timer_start(uint32_t time_ms) {
             APP_ERROR_CHECK(err_code);
         }
     }
+}
+
+// A field IRQ can revoke a pending sleep during flash save or LED effects.
+bool sleep_was_cancelled(void) {
+    return m_sleep_cancelled;
 }
 
 /**

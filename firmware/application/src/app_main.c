@@ -61,7 +61,7 @@ static bool m_is_a_btn_press = false;
 static bool m_is_b_btn_release = false;
 static bool m_is_a_btn_release = false;
 
-static bool m_system_off_processing = false;
+static volatile bool m_system_off_processing = false;
 static bool m_battery_status_display_active = false;
 static uint32_t m_battery_status_display_started_at = 0;
 static uint8_t m_battery_status_display_leds = 0;
@@ -295,6 +295,11 @@ static void button_init(void) {
     nrf_drv_gpiote_in_event_enable(BUTTON_2, true);
 }
 
+static bool is_field_wakeup(void) {
+    return (m_reset_source & (NRF_POWER_RESETREAS_NFC_MASK | NRF_POWER_RESETREAS_LPCOMP_MASK)) ||
+           (m_gpregret_val & RESET_ON_LF_FIELD_EXISTS_Msk);
+}
+
 /**@brief The implementation function to enter deep hibernation
  */
 static void system_off_enter(void) {
@@ -319,18 +324,12 @@ static void system_off_enter(void) {
         for (uint8_t i = 0; i < RGB_LIST_NUM; i++) {
             nrf_gpio_pin_clear(p_led_array[i]);
         }
-        // Power off animation
-        uint8_t animation_config = settings_get_animation_config();
+        // Leave the antennas available until the final GPIO handoff. A second
+        // tap during shutdown can cancel sleep in the field interrupt.
+        uint8_t animation_config = is_field_wakeup() ? SettingsAnimationModeNone : settings_get_animation_config();
         uint8_t slot = tag_emulation_get_slot();
         uint8_t dir = slot > 3 ? 1 : 0;
         uint8_t color = get_color_by_slot(slot);
-        if (m_reset_source & (NRF_POWER_RESETREAS_NFC_MASK | NRF_POWER_RESETREAS_LPCOMP_MASK)) {
-            if (m_reset_source & NRF_POWER_RESETREAS_NFC_MASK) {
-                color = 1;
-            } else {
-                color = 2;
-            }
-        }
         if (animation_config == SettingsAnimationModeFull) {
             if (m_system_off_processing) rgb_marquee_sweep_from_to(color, slot, dir ? 7 : 0);
             if (m_system_off_processing) rgb_marquee_sweep_fade(color, dir, 7, 99, 75);
@@ -343,12 +342,17 @@ static void system_off_enter(void) {
             if (m_system_off_processing) rgb_marquee_symmetric_in(color, slot);
         }
         rgb_marquee_stop();
-        if (!m_system_off_processing) {
+        if (!m_system_off_processing || sleep_was_cancelled()) {
+            bool button_pressed = !m_system_off_processing;
+            m_system_off_processing = false;
             for (uint8_t i = 0; i < RGB_LIST_NUM; i++) {
                 nrf_gpio_pin_clear(p_led_array[i]);
             }
             light_up_by_slot();
-            sleep_timer_start(SLEEP_DELAY_MS_BUTTON_CLICK);
+            // A field interrupt already stopped or rearmed its own timer.
+            if (button_pressed && !sleep_was_cancelled()) {
+                sleep_timer_start(SLEEP_DELAY_MS_BUTTON_CLICK);
+            }
             return;
         }
     }
@@ -475,7 +479,8 @@ static void check_wakeup_src(void) {
     uint8_t dir = slot > 3 ? 1 : 0;
     uint8_t color = get_color_by_slot(slot);
 
-    if (m_reset_source & NRF_POWER_RESETREAS_OFF_MASK) {
+    bool button_wake = (m_reset_source & NRF_POWER_RESETREAS_OFF_MASK) != 0;
+    if (button_wake && !is_field_wakeup()) {
         NRF_LOG_INFO("WakeUp from button");
         advertising_start(false); // Turn on Bluetooth radio
 
@@ -498,8 +503,7 @@ static void check_wakeup_src(void) {
 
         // If no operation follows, wait for the configured timeout and then deep hibernate
         sleep_timer_start(settings_get_sleep_timeout());
-    } else if ((m_reset_source & (NRF_POWER_RESETREAS_NFC_MASK | NRF_POWER_RESETREAS_LPCOMP_MASK)) ||
-               (m_gpregret_val & RESET_ON_LF_FIELD_EXISTS_Msk)) {
+    } else if (is_field_wakeup()) {
         NRF_LOG_INFO("WakeUp from rfid field");
 
         // wake up from hf field.
@@ -515,22 +519,14 @@ static void check_wakeup_src(void) {
             }
         }
 
-        // It is currently the wake-up system of the emulation card event, we can make the strong lights on the field first
-        TAG_FIELD_LED_ON();
-
-        uint8_t animation_config = settings_get_animation_config();
-        if (animation_config == SettingsAnimationModeFull) {
-            // In the case of field wake-up, only one round of RGB is swept as the power-on animation
-            rgb_marquee_sweep_to(color, !dir, dir ? slot : 7 - slot);
-        } else if (animation_config == SettingsAnimationModeSymmetric) {
-            rgb_marquee_symmetric_out(color, slot);
-        } else {
-            set_slot_light_color(color);
+        // Never hold off sensing for an LED sweep. The field IRQ owns the
+        // field indicator. Keep BLE and the configured timeout for a co-wake.
+        if (button_wake) {
+            advertising_start(false);
         }
+        set_slot_light_color(color);
         light_up_by_slot();
-
-        // We can only run tag emulation at field wakeup source.
-        sleep_timer_start(SLEEP_DELAY_MS_FIELD_WAKEUP);
+        sleep_timer_start(button_wake ? settings_get_sleep_timeout() : SLEEP_DELAY_MS_FIELD_WAKEUP);
     } else if (m_reset_source & NRF_POWER_RESETREAS_VBUS_MASK) {
         // nrfx_power_usbstatus_get() can check usb attach status
         NRF_LOG_INFO("WakeUp from VBUS(USB)");
@@ -1159,7 +1155,11 @@ int main(void) {
     on_data_frame_complete(on_data_frame_received);
 
     check_wakeup_src();       // Detect wake-up source and decide BLE broadcast and subsequent hibernation action according to the wake-up source
-    tag_mode_enter();         // Enter card emulation mode by default
+    if (is_field_wakeup()) {
+        tag_mode_enter_on_field_wake();
+    } else {
+        tag_mode_enter();
+    }
 
     // usbd event listener
     APP_ERROR_CHECK(app_usbd_power_events_enable());

@@ -1,0 +1,6 @@
+dist/
+build/
+firmware/objects/
+__pycache__/
+*.pem
+*.key
